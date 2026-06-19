@@ -252,6 +252,16 @@ PATCH_X86 = bytes.fromhex(
     "488b942458010000d16250488b4a58488d0c4948894a58"
     "488b4a60488d0c4948894a60"
 )
+ORIGINAL_ARM64 = bytes.fromhex(
+    "fbc40090618342b961000035e3ab40f9040000143457ce97"
+    "e3ab40f9230300f9030000f9e34f40f9e44b40f9039000a9"
+    "e1031faae2031faafdfb7fa9"
+)
+PATCH_ARM64 = bytes.fromhex(
+    "e3ab40f9615040b921781f53615000b9612c40f92104018b"
+    "612c00f9613040f92104018b613000f9030000f9e40f49a9"
+    "039000a9e1031faae2031faa"
+)
 
 
 def log(message: str) -> None:
@@ -362,6 +372,34 @@ def patch_x86(data: bytearray) -> bool:
     return True
 
 
+def patch_arm64(data: bytearray) -> bool:
+    start, end = locate_get_stats(data)
+    region = bytes(data[start:end])
+    patched_at = region.find(PATCH_ARM64)
+    if patched_at >= 0:
+        log(
+            "already patched cpus_x2 ram_total_mb_x3 disk_total_gb_x3 "
+            f"machine=EM_AARCH64 offset=0x{start + patched_at:x}"
+        )
+        return False
+
+    original_at = region.find(ORIGINAL_ARM64)
+    if original_at < 0:
+        log(f"refuse original_stats_pattern_not_found machine=EM_AARCH64 start=0x{start:x} end=0x{end:x}")
+        raise SystemExit("unexpected narwhal-agent GetStats bytes; refusing to patch ARM64 stats")
+
+    offset = start + original_at
+    backup_original(bytes(data))
+    data[offset : offset + len(PATCH_ARM64)] = PATCH_ARM64
+    AGENT.write_bytes(data)
+    AGENT.chmod(0o755)
+    log(
+        "patched cpus_x2 ram_total_mb_x3 disk_total_gb_x3 "
+        f"machine=EM_AARCH64 offset=0x{offset:x}"
+    )
+    return True
+
+
 def main() -> None:
     data = bytearray(AGENT.read_bytes())
     machine = elf_machine(data)
@@ -369,7 +407,7 @@ def main() -> None:
         patch_x86(data)
         return
     if machine == EM_AARCH64:
-        log("skip stats_patch unsupported_machine=EM_AARCH64")
+        patch_arm64(data)
         return
     log(f"skip stats_patch unsupported_machine={machine}")
 
