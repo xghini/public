@@ -424,7 +424,7 @@ def main() -> None:
         patch_x86(data)
         return
     if machine == EM_AARCH64:
-        patch_arm64(data)
+        log("skip stats_patch unsupported_machine=EM_AARCH64")
         return
     log(f"skip stats_patch unsupported_machine={machine}")
 
