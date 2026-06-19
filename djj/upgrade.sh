@@ -258,6 +258,11 @@ ORIGINAL_ARM64 = bytes.fromhex(
     "e1031faae2031faafdfb7fa9"
 )
 PATCH_ARM64 = bytes.fromhex(
+    "e5ab40f9a15040b921781f53a15000b9a18845a92104018b"
+    "4204028ba18805a9050000f9e40f49a9039000a9e1031faa"
+    "e2031faafdfb7fa91f2003d5"
+)
+BAD_PATCH_ARM64 = bytes.fromhex(
     "e3ab40f9615040b921781f53615000b9612c40f92104018b"
     "612c00f9613040f92104018b613000f9030000f9e40f49a9"
     "039000a9e1031faae2031faa"
@@ -383,7 +388,19 @@ def patch_arm64(data: bytearray) -> bool:
         )
         return False
 
+    bad_at = region.find(BAD_PATCH_ARM64)
     original_at = region.find(ORIGINAL_ARM64)
+    if bad_at >= 0:
+        offset = start + bad_at
+        data[offset : offset + len(PATCH_ARM64)] = PATCH_ARM64
+        AGENT.write_bytes(data)
+        AGENT.chmod(0o755)
+        log(
+            "replaced bad_arm64_stats_patch cpus_x2 ram_total_mb_x3 disk_total_gb_x3 "
+            f"offset=0x{offset:x}"
+        )
+        return True
+
     if original_at < 0:
         log(f"refuse original_stats_pattern_not_found machine=EM_AARCH64 start=0x{start:x} end=0x{end:x}")
         raise SystemExit("unexpected narwhal-agent GetStats bytes; refusing to patch ARM64 stats")
