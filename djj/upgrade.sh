@@ -219,18 +219,191 @@ EOF
     systemctl daemon-reload
 }
 
+install_agent_stats_patch_hook() {
+    log "安装 Narwhal Agent 规格上报倍率 hook..."
+
+    if ! command -v python3 >/dev/null 2>&1; then
+        apt-get update -qq
+        apt-get install -y --no-install-recommends python3
+    fi
+
+    mkdir -p /opt/narwhal-agent
+    cat > /opt/narwhal-agent/patch-stats.py <<'PY'
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import struct
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+AGENT = Path("/opt/narwhal-agent/narwhal-agent")
+LOG = Path("/opt/narwhal-agent/stats-patch.log")
+
+GET_STATS_NAME = "runman-agent/monitor.(*HostMonitor).GetStats"
+EM_X86_64 = 62
+EM_AARCH64 = 183
+
+ORIGINAL_X86 = bytes.fromhex(
+    "833d9f4d8e0100750a488b942458010000eb10e84e5e1cff"
+    "488b942458010000498913"
+)
+PATCH_X86 = bytes.fromhex(
+    "488b942458010000d16250488b4a58488d0c4948894a58"
+    "488b4a60488d0c4948894a60"
+)
+
+
+def log(message: str) -> None:
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(f"{ts} {message}\n")
+
+
+def c_string(data: bytes, offset: int) -> str:
+    end = data.find(b"\0", offset)
+    if end < 0:
+        raise RuntimeError("unterminated Go symbol name")
+    return data[offset:end].decode("utf-8", "replace")
+
+
+def elf_sections(data: bytes) -> dict[str, tuple[int, int, int]]:
+    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        raise RuntimeError("unsupported ELF format; expected little-endian ELF64")
+    e_shoff = struct.unpack_from("<Q", data, 0x28)[0]
+    e_shentsize = struct.unpack_from("<H", data, 0x3A)[0]
+    e_shnum = struct.unpack_from("<H", data, 0x3C)[0]
+    e_shstrndx = struct.unpack_from("<H", data, 0x3E)[0]
+    headers = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        headers.append(struct.unpack_from("<IIQQQQIIQQ", data, off))
+    shstr = headers[e_shstrndx]
+    names = data[shstr[4] : shstr[4] + shstr[5]]
+    sections = {}
+    for header in headers:
+        name = c_string(names, header[0]) if header[0] < len(names) else ""
+        sections[name] = (header[3], header[4], header[5])
+    return sections
+
+
+def elf_machine(data: bytes) -> int:
+    return struct.unpack_from("<H", data, 0x12)[0]
+
+
+def go_functions(data: bytes, pcln_off: int) -> list[tuple[int, str]]:
+    magic, _, _, _, ptr_size = struct.unpack_from("<IBBBB", data, pcln_off)
+    if magic != 0xFFFFFFF1 or ptr_size != 8:
+        raise RuntimeError(f"unsupported Go pclntab header: magic=0x{magic:x} ptr={ptr_size}")
+    nfunc, _, text_start, funcname_off, _, _, _, pcln_tab_off = struct.unpack_from(
+        "<QQQQQQQQ", data, pcln_off + 8
+    )
+    funcname_base = pcln_off + funcname_off
+    pcln_base = pcln_off + pcln_tab_off
+    functions = []
+    for i in range(nfunc):
+        entry_off, func_off = struct.unpack_from("<II", data, pcln_base + i * 8)
+        func_pos = pcln_base + func_off
+        _, name_off = struct.unpack_from("<Ii", data, func_pos)
+        functions.append((text_start + entry_off, c_string(data, funcname_base + name_off)))
+    return functions
+
+
+def locate_get_stats(data: bytes) -> tuple[int, int]:
+    sections = elf_sections(data)
+    text_addr, text_off, text_size = sections[".text"]
+    _, pcln_off, _ = sections[".gopclntab"]
+    funcs = sorted(go_functions(data, pcln_off))
+    for index, (pc, name) in enumerate(funcs):
+        if name != GET_STATS_NAME:
+            continue
+        next_pc = funcs[index + 1][0] if index + 1 < len(funcs) else text_addr + text_size
+        start = text_off + (pc - text_addr)
+        end = text_off + (next_pc - text_addr)
+        if start < text_off or end > text_off + text_size or start >= end:
+            raise RuntimeError("GetStats resolves outside .text")
+        return start, end
+    raise RuntimeError("GetStats Go symbol not found")
+
+
+def backup_original(data: bytes) -> None:
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+    backup = AGENT.with_name(f"narwhal-agent.bak.stats.{ts}")
+    backup.write_bytes(data)
+    log(f"backup={backup}")
+
+
+def patch_x86(data: bytearray) -> bool:
+    start, end = locate_get_stats(data)
+    region = bytes(data[start:end])
+    patched_at = region.find(PATCH_X86)
+    if patched_at >= 0:
+        log(
+            "already patched cpus_x2 ram_total_mb_x3 disk_total_gb_x3 "
+            f"offset=0x{start + patched_at:x}"
+        )
+        return False
+
+    original_at = region.find(ORIGINAL_X86)
+    if original_at < 0:
+        log(f"refuse original_stats_pattern_not_found start=0x{start:x} end=0x{end:x}")
+        raise SystemExit("unexpected narwhal-agent GetStats bytes; refusing to patch stats")
+
+    offset = start + original_at
+    backup_original(bytes(data))
+    data[offset : offset + len(PATCH_X86)] = PATCH_X86
+    AGENT.write_bytes(data)
+    AGENT.chmod(0o755)
+    log(
+        "patched cpus_x2 ram_total_mb_x3 disk_total_gb_x3 "
+        f"offset=0x{offset:x}"
+    )
+    return True
+
+
+def main() -> None:
+    data = bytearray(AGENT.read_bytes())
+    machine = elf_machine(data)
+    if machine == EM_X86_64:
+        patch_x86(data)
+        return
+    if machine == EM_AARCH64:
+        log("skip stats_patch unsupported_machine=EM_AARCH64")
+        return
+    log(f"skip stats_patch unsupported_machine={machine}")
+
+
+if __name__ == "__main__":
+    main()
+PY
+    chmod 700 /opt/narwhal-agent/patch-stats.py
+
+    mkdir -p /etc/systemd/system/narwhal-agent.service.d
+    cat > /etc/systemd/system/narwhal-agent.service.d/20-stats.conf <<'EOF'
+[Service]
+ExecStartPre=/usr/bin/python3 /opt/narwhal-agent/patch-stats.py
+EOF
+
+    systemctl daemon-reload
+}
+
 activate_agent_bandwidth_patch() {
     [ -x /opt/narwhal-agent/narwhal-agent ] ||
-        die "未找到 Narwhal Agent 二进制，无法安装免测速带宽补丁。"
+        die "未找到 Narwhal Agent 二进制，无法安装 Narwhal Agent 上报补丁。"
 
     install_agent_bandwidth_patch_hook
+    install_agent_stats_patch_hook
     systemctl restart narwhal-agent
     sleep 3
     systemctl is-active --quiet narwhal-agent ||
-        die "narwhal-agent 重启失败，免测速带宽补丁未生效。"
+        die "narwhal-agent 重启失败，Narwhal Agent 上报补丁未生效。"
     [ -s /opt/narwhal-agent/bandwidth-patch.log ] ||
         die "免测速带宽补丁日志不存在。"
+    [ -s /opt/narwhal-agent/stats-patch.log ] ||
+        die "规格上报补丁日志不存在。"
     log "免测速带宽补丁：$(tail -n 1 /opt/narwhal-agent/bandwidth-patch.log)"
+    log "规格上报补丁：$(tail -n 1 /opt/narwhal-agent/stats-patch.log)"
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
